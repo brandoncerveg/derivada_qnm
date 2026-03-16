@@ -280,6 +280,38 @@ def L_re_floor(omega1, floor_val=0.15, a=30.0):
     return torch.sigmoid(a * (floor_val - omega1))
 
 
+def L_nodes(psi1, psi2, y, target_nodes, a=10.0):
+    """
+    Pérdida diferenciable de conteo de nodos.
+
+    Aproxima el número de cambios de signo en Re(ψ) e Im(ψ)
+    usando productos de tanh en puntos consecutivos (ordenados por y):
+        signo estable (+1) → sin nodo
+        cambio de signo (−1) → nodo
+
+    Penaliza cuando el conteo estimado difiere de target_nodes.
+
+    Args:
+        psi1, psi2   : Re(ψ), Im(ψ)  shape (batch, 1)
+        y            : coordenadas,   shape (batch, 1)
+        target_nodes : número de nodos esperado (= target_mode para Pöschl-Teller)
+        a            : sharpness del tanh (mayor → más preciso, gradientes menores cerca de 0)
+    """
+    sort_idx = torch.argsort(y.squeeze())
+    p1 = psi1.squeeze()[sort_idx]
+    p2 = psi2.squeeze()[sort_idx]
+
+    # Producto de tanh consecutivos: ≈ -1 en cambio de signo, ≈ +1 sin cambio
+    signs1 = torch.tanh(a * p1[:-1]) * torch.tanh(a * p1[1:])
+    nodes1 = (0.5 * (1.0 - signs1)).sum()
+
+    signs2 = torch.tanh(a * p2[:-1]) * torch.tanh(a * p2[1:])
+    nodes2 = (0.5 * (1.0 - signs2)).sum()
+
+    node_est = (nodes1 + nodes2) / 2.0
+    return (node_est - target_nodes) ** 2
+
+
 def estimate_target_im(known_im_qnms):
     """
     Estima Im(ω) del próximo modo usando el espaciado de los modos conocidos.
@@ -361,6 +393,7 @@ def run_Scan_Poschl_Teller(y0, yf, neurons, epochs, n_train, lr, minibatch_numbe
     Loss_nontriv_history = []
     Loss_excite_history = []
     Loss_Lc_history = []
+    Loss_nodes_history = []
     omega1_history = []
     omega2_history = []
 
@@ -377,6 +410,7 @@ def run_Scan_Poschl_Teller(y0, yf, neurons, epochs, n_train, lr, minibatch_numbe
     w_Lc_low   = 0.0   # FIX 2: peso de barrera inferior (se configura abajo)
     w_re_floor = 0.0   # FIX 4: peso de protección Re(ω) (se configura abajo)
     w_no       = 0.0   # FIX 1: AQUÍ, no dentro del minibatch loop
+    w_nodes    = 0.0 if target_mode == 0 else 1.0   # pérdida de nodos
 
     # ── Barreras superiores L_c: una por cada modo ya conocido ──
     barriers_upper = []
@@ -422,6 +456,7 @@ def run_Scan_Poschl_Teller(y0, yf, neurons, epochs, n_train, lr, minibatch_numbe
     w_Lc_0       = w_Lc
     w_Lc_low_0   = w_Lc_low
     w_re_floor_0 = w_re_floor
+    w_nodes_0    = w_nodes
 
     # Parámetros del scheduling continuo — TUNED C + PDE-only
     decay_start    = 0.40    # fracción de epochs donde empieza el decay
@@ -465,6 +500,7 @@ def run_Scan_Poschl_Teller(y0, yf, neurons, epochs, n_train, lr, minibatch_numbe
         epoch_Loss_nontriv = 0.0
         epoch_Loss_excite  = 0.0
         epoch_Loss_Lc      = 0.0
+        epoch_Loss_nodes   = 0.0
         omega1_last = omega2_last = None
 
         for nb in range(minibatch_number):
@@ -498,6 +534,7 @@ def run_Scan_Poschl_Teller(y0, yf, neurons, epochs, n_train, lr, minibatch_numbe
                     Loss_excite  = torch.tensor(0.0, dtype=dtype, device=DEVICE)
                     Loss_Lc      = torch.tensor(0.0, dtype=dtype, device=DEVICE)
                     Loss_nontriv_1 = torch.tensor(0.0, dtype=dtype, device=DEVICE)
+                    Loss_nodes_t = torch.tensor(0.0, dtype=dtype, device=DEVICE)
 
                     Loss = (w_pde     * Loss_PDE
                           + w_nontriv * Loss_nontriv)
@@ -509,6 +546,9 @@ def run_Scan_Poschl_Teller(y0, yf, neurons, epochs, n_train, lr, minibatch_numbe
 
                     # L_excite: maximizar oscilaciones
                     Loss_excite = L_excite(psi1_hat, psi2_hat, y_mb)
+
+                    # L_nodes: forzar exactamente target_mode nodos
+                    Loss_nodes_t = L_nodes(psi1_hat, psi2_hat, y_mb, target_mode)
 
                     # Barreras superiores: una por cada modo conocido
                     Loss_Lc_upper = sum(
@@ -535,6 +575,7 @@ def run_Scan_Poschl_Teller(y0, yf, neurons, epochs, n_train, lr, minibatch_numbe
 
                     Loss = (w_pde      * Loss_PDE
                           + w_excite   * Loss_excite
+                          + w_nodes    * Loss_nodes_t
                           + w_Lc       * Loss_Lc_upper
                           + w_Lc_low   * Loss_Lc_low
                           + w_no       * Loss_nontriv_1
@@ -553,6 +594,7 @@ def run_Scan_Poschl_Teller(y0, yf, neurons, epochs, n_train, lr, minibatch_numbe
             epoch_Loss_nontriv += Loss_nontriv.detach().item()
             epoch_Loss_excite  += Loss_excite.detach().item()
             epoch_Loss_Lc      += Loss_Lc.detach().item() if torch.is_tensor(Loss_Lc) else Loss_Lc
+            epoch_Loss_nodes   += Loss_nodes_t.detach().item()
             omega1_last = omega1.detach().item()
             omega2_last = omega2.detach().item()
 
@@ -562,6 +604,7 @@ def run_Scan_Poschl_Teller(y0, yf, neurons, epochs, n_train, lr, minibatch_numbe
         epoch_Loss_nontriv /= minibatch_number
         epoch_Loss_excite  /= minibatch_number
         epoch_Loss_Lc      /= minibatch_number
+        epoch_Loss_nodes   /= minibatch_number
 
         if tt % 10 == 0 or tt == epochs - 1:
             Loss_history.append(epoch_Loss)
@@ -569,6 +612,7 @@ def run_Scan_Poschl_Teller(y0, yf, neurons, epochs, n_train, lr, minibatch_numbe
             Loss_nontriv_history.append(epoch_Loss_nontriv)
             Loss_excite_history.append(epoch_Loss_excite)
             Loss_Lc_history.append(epoch_Loss_Lc)
+            Loss_nodes_history.append(epoch_Loss_nodes)
             omega1_history.append(omega1_last)
             omega2_history.append(omega2_last)
 
@@ -585,11 +629,13 @@ def run_Scan_Poschl_Teller(y0, yf, neurons, epochs, n_train, lr, minibatch_numbe
                 w_Lc_low   = 0.0
                 w_no       = 0.0
                 w_re_floor = 0.0
+                w_nodes    = 0.0
             else:
                 # ── Fase de guía: scheduling continuo ──────────
                 if frac > decay_start:
                     progress = (frac - decay_start) / (1.0 - decay_start)
                     w_excite = w_excite_0 * math.exp(-decay_rate * progress)
+                    w_nodes  = w_nodes_0  * math.exp(-decay_rate * progress)
                     decay_factor = math.exp(-decay_rate * 0.5 * progress)
                     w_Lc     = max(Lc_floor * w_Lc_0,     w_Lc_0     * decay_factor)
                     w_Lc_low = max(Lc_floor * w_Lc_low_0, w_Lc_low_0 * decay_factor)
@@ -615,6 +661,7 @@ def run_Scan_Poschl_Teller(y0, yf, neurons, epochs, n_train, lr, minibatch_numbe
             print(f"  {'Loss Lc':<18}: {epoch_Loss_Lc:.4e}   (w_up={w_Lc:.4f}  w_low={w_Lc_low:.4f})")
             print(f"  {'ω':<18}: {omega1_last:.6f} + {omega2_last:.6f}i")
             if target_mode >= 1:
+                print(f"  {'Loss nodes':<18}: {epoch_Loss_nodes:.4e}   (w={w_nodes:.4f})")
                 print(f"  {'w_no (nontriv2)':<18}: {w_no:.4f}")
                 print(f"  {'w_re_floor':<18}: {w_re_floor:.4f}")
             print(f"{'─'*55}")
@@ -632,16 +679,17 @@ def run_Scan_Poschl_Teller(y0, yf, neurons, epochs, n_train, lr, minibatch_numbe
         Loss_nontriv_history = np.repeat(Loss_nontriv_history, factor).tolist()[:epochs]
         Loss_excite_history  = np.repeat(Loss_excite_history,  factor).tolist()[:epochs]
         Loss_Lc_history      = np.repeat(Loss_Lc_history,      factor).tolist()[:epochs]
+        Loss_nodes_history   = np.repeat(Loss_nodes_history,   factor).tolist()[:epochs]
         omega1_history       = np.repeat(omega1_history,       factor).tolist()[:epochs]
         omega2_history       = np.repeat(omega2_history,       factor).tolist()[:epochs]
 
     # Índices de loss_hists:
     # [0] Loss total  [1] Loss PDE  [2] Loss nontriv
     # [3] omega1 Re   [4] omega2 Im [5] model_array
-    # [6] Loss excite [7] Loss Lc
+    # [6] Loss excite [7] Loss Lc   [8] Loss nodes
     loss_hists = [Loss_history, Loss_PDE_history, Loss_nontriv_history,
                   omega1_history, omega2_history, model_array,
-                  Loss_excite_history, Loss_Lc_history]
+                  Loss_excite_history, Loss_Lc_history, Loss_nodes_history]
     
     print(f"\n{'='*60}")
     print(f"Entrenamiento completado en {runTime/60:.2f} minutos")
@@ -838,6 +886,7 @@ def plot_loss(loss_hists, path, logscale=True):
         'Nontriv': (np.array(loss_hists[2]), '#4CAF50'),
         'Excite' : (np.array(loss_hists[6]), '#FF9800'),
         'Lc'     : (np.array(loss_hists[7]), '#E91E63'),
+        'Nodes'  : (np.array(loss_hists[8]), '#9C27B0'),
     }
 
     # Individuales
@@ -885,6 +934,7 @@ def generar_diagnostico(loss_hists, path, runTime, hyperparams, target_mode, kno
     loss_ntriv = np.array(loss_hists[2])
     loss_exc   = np.array(loss_hists[6])
     loss_lc    = np.array(loss_hists[7])
+    loss_nodes = np.array(loss_hists[8])
 
     n = len(omega1_arr)
     k50  = max(1, n // 20)   # último 5%
@@ -961,6 +1011,7 @@ def generar_diagnostico(loss_hists, path, runTime, hyperparams, target_mode, kno
     lines.append(resumen_loss(loss_ntriv, "Nontriv"))
     lines.append(resumen_loss(loss_exc,   "Excite"))
     lines.append(resumen_loss(loss_lc,    "Lc"))
+    lines.append(resumen_loss(loss_nodes, "Nodes"))
 
     lines.append("\n── HIPERPARÁMETROS ──────────────────────────────────────")
     for k, v in hyperparams.items():
